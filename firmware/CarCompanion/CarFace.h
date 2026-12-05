@@ -65,7 +65,7 @@ static const float PRESETS[MOOD_COUNT][PARAM_COUNT] = {
   {  0,    0,    42,    24,  15,  0,    0,   0,    0,   0.6, 0,    15,  0,   1,   0,   4,   49,  0,  0,  0,  0,   0 }, // SHOCKED
   {  0,    2,    41,    24,  11,  0,    0.62,0,    0,   0,   0,    20,  0,   0,   0,   4,   48,  0,  0,  0,  0,   0 }, // SLEEPY
   {  0,    3,    41,    26,  11,  0,    1,   0,    0,   0,   0,    28,  0,   0,   0,   4,   48,  0,  0,  0,  0,   0 }, // ASLEEP
-  {  0,    0,    33,    24,   5,  0,    0,   0,    0,   0.8, 0.6,  10,  0,   1,   0,   3,   46,  1,  0,  0,  0,   0 }, // SPEEDING
+  {  0,    1,    40,    24,  11,  0,    0.22,0,    0,   0.8,-0.5,  30,  0,   0,   0,   4,   47,  1,  1,  0,  0,   0 }, // SPEEDING
   {  0,    3,    41,    23,  11,  0,    0,   0,    1,   1,  -0.7,  22, -4,   0,   0,   4,   48,  0,  0,  0,  0,   0 }, // BRAKING
   {  0,    1,    40,    23,  11,  0.25, 0.45,0,    0,   1,   0.45, 30,  0,   0,   0,   4,   48,  0,  1,  0,  0,   0 }, // RATTLED
   {  0,    0,    40,    23,  12,  0,    0,   0,    1,   0.9, 0.6,  14,  0,   0.9, 0,   4,   49,  0,  0,  0,  0,   0 }, // OOF
@@ -99,7 +99,8 @@ static const float DROPY[6] = { 8, 13, 27, 42, 46, 56 };
 // rebuilt every frame so a colour can fade (the blush) without redrawing.
 enum Colour : uint8_t {
   C_BG, C_EYE, C_SHINE, C_BROW, C_MOUTH, C_MOUTH_IN, C_TEETH, C_BLUSH, C_NOTE, C_ZZZ,
-  C_SPEED, C_RAIN, C_WIPER, C_FLY, C_PUFF, C_BUBBLE, C_SPRAY, C_HUB, COLOUR_COUNT
+  C_SPEED, C_RAIN, C_WIPER, C_FLY, C_PUFF, C_BUBBLE, C_SPRAY, C_HUB,
+  C_REV_OFF, C_REV_LO, C_REV_MID, C_REV_HI, COLOUR_COUNT
 };
 static inline uint16_t rgb565(uint32_t rgb) {
   return (uint16_t)(((rgb >> 8) & 0xF800) | ((rgb >> 5) & 0x07E0) | ((rgb >> 3) & 0x001F));
@@ -115,7 +116,7 @@ static const uint32_t PALETTE_RGB[COLOUR_COUNT] = {
   0xFF4F8B,  // C_BLUSH    cheeks (faded in and out; turns green when queasy)
   0xFFD447,  // C_NOTE     music notes
   0xA99CFF,  // C_ZZZ      z's
-  0xFFA23A,  // C_SPEED    speed lines
+  0x9FF6FF,  // C_SPEED    warp streaks when speeding up
   0x4DA6FF,  // C_RAIN     raindrops
   0xB8C0CC,  // C_WIPER
   0xD8D2A8,  // C_FLY
@@ -123,6 +124,10 @@ static const uint32_t PALETTE_RGB[COLOUR_COUNT] = {
   0xF2F2FF,  // C_BUBBLE   thought bubble
   0x9FF0C8,  // C_SPRAY    sneeze
   0xFFFFFF,  // C_HUB      turbo hub
+  0x2A2C33,  // C_REV_OFF  rev meter: unlit ticks
+  0x43E97B,  // C_REV_LO   rev meter: green
+  0xFFD23F,  // C_REV_MID  rev meter: yellow
+  0xFF3B3B,  // C_REV_HI   rev meter: redline
 };
 static const uint32_t BLUSH_GREEN = 0x86D94A;
 
@@ -403,8 +408,8 @@ class CarFace {
     bool asleep = p[LID] > 0.8f;
     float bob = asleep ? sinf(t_ * 6.2832f / 5.0f) * 1.3f : sinf(t_ * 6.2832f / 4.0f) * 0.7f;
     float fx = p[SPEED_FX];
-    float cx = 64 + p[LOOK_X] + fx * sinf(t_ * 53) * 1.2f + shX_;
-    float cy = p[LOOK_Y] + bob + fx * sinf(t_ * 41 + 1) * 0.8f + shY_ - surgeCur_ * 5;
+    float cx = 64 + p[LOOK_X] + fx * sinf(t_ * 53) * 0.5f + shX_;
+    float cy = p[LOOK_Y] + bob + fx * sinf(t_ * 41 + 1) * 0.4f + shY_ - surgeCur_ * 5;
     // Music: nod down on every beat (100 BPM) and rock side to side.
     float beat = p[BEAT], tilt = 0;
     if (beat > 0.02f) {
@@ -468,7 +473,9 @@ class CarFace {
     fg_ = C_MOUTH;
     if (teeth > 0.15f) {
       // Gritted teeth, the grimace wobbling with the shaking.
-      teethMouth(mx, my - shY_ * 0.35f, p[MOUTH_W], 2 + 6 * teeth, shY_ * 0.5f + sinf(t_ * 31) * 0.8f * teeth);
+      // speeding up: the teeth curve into a grin with a little engine rumble
+      teethMouth(mx, my - shY_ * 0.35f, p[MOUTH_W], 2 + 6 * teeth,
+                 shY_ * 0.5f + (md == SPEEDING ? -5 * fx + sinf(t_ * 47) * 0.3f : sinf(t_ * 31) * 0.8f * teeth));
     } else {
       mouth(mx, my, p[MOUTH_W], p[MOUTH_CURVE], p[MOUTH_OPEN], p[MOUTH_GRIN], p[MOUTH_THICK]);
     }
@@ -500,6 +507,7 @@ class CarFace {
       }
     }
     if (md >= SNEEZE) actOverlay(md, atau, cx, cy, mx, my);
+    if (fx > 0.02f) revGauge(fx);
   }
 
  private:
@@ -1201,17 +1209,38 @@ class CarFace {
   }
 
   // Streaks rushing outward from behind the face.
+  // Speeding up, part 1: warp streaks. Stars fly out from behind the face and
+  // stretch into streaks the harder you push. They stop short of the rev meter.
   void speedLines(float fx) {
-    // round now, like the screen: from just outside the face out past the rim
-    int n = (int)(fx * 12 + 0.5f);
+    int n = (int)(fx * 16 + 0.5f);
+    float push = clampf(surgeCur_, 0, 1);
     fg_ = C_SPEED;
     for (int i = 0; i < n; i++) {
-      float ang = i * 0.5236f + 0.26f + ((i * 7) % 5) * 0.08f;
-      float ph = t_ * 1.6f + ((i * 37) % 11) / 11.0f;
+      float ang = fmodf(i * 2.39996f, 6.2832f);
+      float ph = t_ * (0.5f + 0.9f * push) * (0.8f + ((i * 7) % 5) * 0.1f) + ((i * 37) % 17) / 17.0f;
       ph -= floorf(ph);
-      float r0 = 46 + ph * 34, len = 4 + ph * 12;
+      float r0 = 44 + ph * ph * 20, r1 = fminf(66, r0 + 0.3f + ph * (2 + 10 * push * fx));
       float ca = cosf(ang), sa = sinf(ang);
-      capsule(64 + ca * r0, 32 + sa * r0, 64 + ca * (r0 + len), 32 + sa * (r0 + len), 1.0f);
+      capsule(64 + ca * r0, 32 + sa * r0, 64 + ca * r1, 32 + sa * r1, 1.0f);
+    }
+  }
+  // Speeding up, part 2: a rev meter round the rim of the round screen. It
+  // sweeps from green through yellow to red with the push, thicker at the redline.
+  void revGauge(float fx) {
+    float fill = fx * clampf(surgeCur_ + sinf(t_ * 45) * 0.02f, 0, 1);
+    const int N = 24;
+    for (int i = 0; i < N; i++) {
+      float u0 = (float)i / N, u1 = (i + 0.65f) / N;
+      if (u0 > fx) break;
+      float a0 = 2.356f + u0 * 4.712f, a1 = 2.356f + u1 * 4.712f;
+      float x0 = 64 + cosf(a0) * 70, y0 = 32 + sinf(a0) * 70, x1 = 64 + cosf(a1) * 70, y1 = 32 + sinf(a1) * 70;
+      if (u0 < fill) {
+        fg_ = u0 < 0.5f ? C_REV_LO : u0 < 0.8f ? C_REV_MID : C_REV_HI;
+        capsule(x0, y0, x1, y1, i >= N - 5 ? 1.5f : 1.1f);
+      } else {
+        fg_ = C_REV_OFF;
+        capsule(x0, y0, x0, y0, 0.6f);
+      }
     }
   }
 };
