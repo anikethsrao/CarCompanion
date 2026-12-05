@@ -6,13 +6,21 @@
 // spring, so any expression blends smoothly into any other. On top of that
 // the face blinks, glances around, breathes, and leans into turns.
 //
-// Header-only. Works with any display class that has
-//   fillScreen(c), drawFastHLine(x,y,w,c), drawFastVLine(x,y,h,c), display()
-// e.g. Adafruit_SSD1306. Uses no bitmaps, ~200 bytes of RAM.
+// Drawn in colour for the 1.28" round 240x240 GC9A01 display. The face is
+// still designed on a 128x64 grid (all the numbers below are in those units);
+// it is scaled up 1.6x and centred on the round screen, so that whole grid
+// sits inside a 115 px radius and nothing is ever cut off by the circle.
 //
-//   Adafruit_SSD1306 display(128, 64, &Wire, -1);
-//   carface::CarFace<Adafruit_SSD1306> face(display);
-//   void setup() { display.begin(SSD1306_SWITCHCAPVCC, 0x3C); face.begin(millis()); }
+// Header-only. Works with any display class that has
+//   fillScreen(c), drawFastHLine(x,y,w,c), drawFastVLine(x,y,h,c),
+//   setPalette(const uint16_t* rgb565, n), display()
+// where c is a colour index (see Colour below). FaceScreen.h provides one
+// for the GC9A01: an 8-bit 240x240 frame buffer that only sends what changed.
+//
+//   Adafruit_GC9A01A tft(CS, DC, RST);
+//   carface::FaceScreen<Adafruit_GC9A01A> screen(tft);
+//   carface::CarFace<carface::FaceScreen<Adafruit_GC9A01A>> face(screen);
+//   void setup() { tft.begin(); screen.begin(); face.begin(millis()); }
 //   void loop()  { face.drive(forwardG, lateralG, millis()); face.update(millis()); }
 //
 // drive() is optional: call setMood()/flash()/setLean()/wake()/playCruise() yourself
@@ -87,6 +95,42 @@ static const float HIC[4] = { 0.6f, 1.7f, 2.8f, 6.2f };            // when the h
 static const float DROPX[6] = { 46, 86, 64, 121, 7, 30 };         // where the raindrops land
 static const float DROPY[6] = { 8, 13, 27, 42, 46, 56 };
 
+// Colour indices. The real colours live in the palette (RGB565), which is
+// rebuilt every frame so a colour can fade (the blush) without redrawing.
+enum Colour : uint8_t {
+  C_BG, C_EYE, C_SHINE, C_BROW, C_MOUTH, C_MOUTH_IN, C_TEETH, C_BLUSH, C_NOTE, C_ZZZ,
+  C_SPEED, C_RAIN, C_WIPER, C_FLY, C_PUFF, C_BUBBLE, C_SPRAY, C_HUB, COLOUR_COUNT
+};
+static inline uint16_t rgb565(uint32_t rgb) {
+  return (uint16_t)(((rgb >> 8) & 0xF800) | ((rgb >> 5) & 0x07E0) | ((rgb >> 3) & 0x001F));
+}
+static const uint32_t PALETTE_RGB[COLOUR_COUNT] = {
+  0x000000,  // C_BG       background (black blends into the glass)
+  0x5FE6FF,  // C_EYE      eyes: bright aqua
+  0xFFFFFF,  // C_SHINE    the sparkle in each eye
+  0x3FB4DC,  // C_BROW     brows: a deeper aqua
+  0xFF6F86,  // C_MOUTH    mouth and lips: coral pink
+  0x5C1026,  // C_MOUTH_IN inside an open mouth
+  0xFFFFFF,  // C_TEETH
+  0xFF4F8B,  // C_BLUSH    cheeks (faded in and out; turns green when queasy)
+  0xFFD447,  // C_NOTE     music notes
+  0xA99CFF,  // C_ZZZ      z's
+  0xFFA23A,  // C_SPEED    speed lines
+  0x4DA6FF,  // C_RAIN     raindrops
+  0xB8C0CC,  // C_WIPER
+  0xD8D2A8,  // C_FLY
+  0xD9E6F2,  // C_PUFF     puffs of breath, hiccup marks
+  0xF2F2FF,  // C_BUBBLE   thought bubble
+  0x9FF0C8,  // C_SPRAY    sneeze
+  0xFFFFFF,  // C_HUB      turbo hub
+};
+static const uint32_t BLUSH_GREEN = 0x86D94A;
+
+// Where the 128x64 design grid lands on the 240x240 screen.
+static constexpr int SCREEN_PX = 240;
+static constexpr float SCALE = 1.6f;
+static constexpr float ORG_X = SCREEN_PX / 2 - 64 * SCALE, ORG_Y = SCREEN_PX / 2 - 32 * SCALE;
+
 static const char* const MOOD_NAMES[MOOD_COUNT] = {
   "neutral", "content", "joy", "shocked", "sleepy", "asleep", "speeding", "braking",
   "rattled", "oof", "music", "whistle", "turbo", "doze",
@@ -119,8 +163,6 @@ class CarFace {
   void flash(Mood m, uint16_t ms) { flash_ = m; flashUntil_ = t_ + ms / 1000.0f; }
   // -1..1: slide the face left/right, as if pushed by a turn.
   void setLean(float l) { lean_ = clampf(l, -1, 1); }
-  // Light background with dark features (original look) or the reverse.
-  void setLightBackground(bool on) { light_ = on; }
   void setFrameInterval(uint16_t ms) { frameMs_ = ms; }
   // g needed to flash SHOCKED when speeding up or braking starts.
   void setShockThreshold(float g) { shockG_ = g; }
@@ -274,6 +316,8 @@ class CarFace {
     lastMs_ = nowMs; lastFrameMs_ = nowMs;
     step(dt);
     render();
+    buildPalette();
+    d_.setPalette(pal_, COLOUR_COUNT);
     d_.display();
     return true;
   }
@@ -338,12 +382,24 @@ class CarFace {
 
     updateBlink(m);
     if (cur_[LID] > 0.85f) zClock_ += dt; else zClock_ = 0;
+
+    // Rosy cheeks when happy, green ones when queasy after the turbo.
+    float bt = clampf(cur_[HAPPY] * 0.9f + fmaxf(0, cur_[MOUTH_CURVE]) / 3 * 0.55f + fmaxf(0, cur_[MOUTH_GRIN]) / 5 * 0.7f, 0, 1);
+    float gt = 0;
+    if (m == TURBO) {
+      float tau = turboTau(moodT_);
+      gt = win(tau, 7.4f, 9.6f, 0.4f);
+      bt = fmaxf(bt, gt);
+    }
+    if (m == ASLEEP) bt *= 0.4f;
+    blush_ += (bt - blush_) * fminf(1, dt * 5);
+    green_ += (gt - green_) * fminf(1, dt * 5);
   }
 
   void render() {
     const float* p = cur_;
-    fg_ = light_ ? 0 : 1;
-    d_.fillScreen(light_ ? 1 : 0);
+    fg_ = C_BG;
+    d_.fillScreen(C_BG);
     bool asleep = p[LID] > 0.8f;
     float bob = asleep ? sinf(t_ * 6.2832f / 5.0f) * 1.3f : sinf(t_ * 6.2832f / 4.0f) * 0.7f;
     float fx = p[SPEED_FX];
@@ -369,6 +425,7 @@ class CarFace {
       float u = tau < 5 ? (tau - 0.15f) / 0.65f : (tau - 10.35f) / 0.65f;
       if (u > 0 && u < 1) {
         float px = cx + p[MOUTH_X] + 9 + u * 16, py = p[MOUTH_Y] + cy;
+        fg_ = C_PUFF;
         for (int i = -1; i <= 1; i++)
           capsule(px, py + i * (3 + u * 3), px + 5 - (i ? 1 : 0), py + i * (4 + u * 4), 0.8f);
       }
@@ -376,13 +433,22 @@ class CarFace {
     }
 
     float lid = p[LID] + (1 - p[LID]) * blinkAmt_;
+    if (blush_ > 0.2f) {  // cheeks, under the outer half of each eye
+      fg_ = C_BLUSH;
+      for (int side = -1; side <= 1; side += 2) {
+        float bx = cx + side * (p[EYE_SPREAD] - f.cross + 3) + gx_ * 0.5f;
+        float by = p[EYE_Y] + cy + gy_ * 0.5f + side * tilt * 2.5f + p[EYE_R] * 0.75f + 6.5f;
+        capsule(bx - 3.2f, by, bx + 3.2f, by, 2.3f);
+      }
+    }
     for (int side = -1; side <= 1; side += 2) {
       float ex = cx + side * (p[EYE_SPREAD] - f.cross) + gx_;
       float ey = p[EYE_Y] + cy + gy_ + side * tilt * 2.5f;
       float r = p[EYE_R] * (1 + side * p[EYE_SKEW] * 0.3f);
       float sq = p[SQUEEZE];
       float er = r * (1 - sq);
-      if (er > 1.2f) eye(ex, ey, er, er, side > 0 ? lid + (1 - lid) * f.winkR : lid, p[HAPPY]);
+      if (er > 1.2f) { fg_ = C_EYE; eye(ex, ey, er, er, side > 0 ? lid + (1 - lid) * f.winkR : lid, p[HAPPY]); }
+      fg_ = C_EYE;
       if (sq > 0.05f) {
         float k = r * 0.95f * fminf(1, sq * 1.4f);
         float tipX = ex - side * 0.5f * k;
@@ -390,6 +456,7 @@ class CarFace {
         capsule(tipX, ey, ex + side * 0.5f * k, ey + 0.65f * k, 1.9f);
       }
       if (p[BROW] > 0.08f) {
+        fg_ = C_BROW;
         float L = r * 1.25f * p[BROW];
         float by = ey - r - 3.5f - p[BROW] * 1.5f - (side > 0 ? f.browR : 0);
         float inner = -p[BROW_TILT] * 3.5f, outer = p[BROW_TILT] * 3.5f;
@@ -398,6 +465,7 @@ class CarFace {
     }
     float teeth = p[TEETH];
     float mx = cx + gx_ * 0.4f + p[MOUTH_X] - tilt * 3, my = p[MOUTH_Y] + cy + gy_ * 0.4f;
+    fg_ = C_MOUTH;
     if (teeth > 0.15f) {
       // Gritted teeth, the grimace wobbling with the shaking.
       teethMouth(mx, my - shY_ * 0.35f, p[MOUTH_W], 2 + 6 * teeth, shY_ * 0.5f + sinf(t_ * 31) * 0.8f * teeth);
@@ -407,6 +475,7 @@ class CarFace {
 
     if (p[NOTES] > 0.05f) {  // music notes: from the mouth when whistling, else between the eyes
       bool wh = md == WHISTLE;
+      fg_ = C_NOTE;
       int n = (int)(p[NOTES] * 3 + 0.5f);
       for (int i = 0; i < n; i++) {
         float ph = t_ / 1.8f + i / 3.0f;
@@ -420,6 +489,7 @@ class CarFace {
 
     if (p[LID] > 0.85f && md != TURBO && md < SNEEZE) {  // floating z's from above the right eye
       float ox = cx + p[EYE_SPREAD] + 6, oy = p[EYE_Y] + cy - 8;
+      fg_ = C_ZZZ;
       for (int i = 0; i < 3; i++) {
         float ph = zClock_ / 2.4f + i / 3.0f - 0.4f;
         if (ph < 0) continue;
@@ -445,8 +515,9 @@ class CarFace {
   float flashUntil_ = 0, t_ = 0, lean_ = 0, shockG_ = 0.25f;
   uint32_t lastMs_ = 0, lastFrameMs_ = 0;
   uint16_t frameMs_ = 33;
-  bool light_ = true;
-  uint8_t fg_ = 0;
+  uint8_t fg_ = C_BG;
+  float blush_ = 0, green_ = 0;
+  uint16_t pal_[COLOUR_COUNT];
   uint32_t rng_ = 1;
   float blinkStart_ = -10, blinkSlow_ = 1, nextBlink_ = 2, blinkAmt_ = 0;
   float gx_ = 0, gy_ = 0, gvx_ = 0, gvy_ = 0, gtx_ = 0, gty_ = 0, nextGaze_ = 1;
@@ -711,7 +782,7 @@ class CarFace {
     } else if (m == PEEK) {
       // slides off the bottom, peeks up with just its eyes, ducks, pops up grinning
       if (tau < 0.6f) o[MOUTH_W] = 20;
-      if (tau > 2.0f && tau < 4.2f) { o[EYE_R] = 12; o[BROW] = 0.5f; }
+      if (tau > 2.0f && tau < 4.2f) { o[EYE_R] = 12; o[BROW] = 0.5f; o[MOUTH_Y] = 60; }  // mouth stays hidden below the rim
       if (tau >= 4.2f && tau < 6.3f) {
         o[HAPPY] = 1; o[MOUTH_W] = 24; o[MOUTH_GRIN] = 5; o[MOUTH_CURVE] = 0; o[MOUTH_THICK] = 4; o[EYE_R] = 12;
       }
@@ -748,10 +819,12 @@ class CarFace {
       float idle = 0.3f * win(tau, 1.0f, 5.1f, 0.2f);
       f.ox = sinf(tau * 70) * (1.3f * e + idle); f.oy = cosf(tau * 83) * (0.9f * e + idle);
     } else if (m == PEEK) {
-      float y = 62 * ease((tau - 0.5f) / 0.8f);
-      if (tau >= 2.3f) y = lerpf(62, 31, ease((tau - 2.3f) / 0.6f));
-      if (tau >= 3.7f) y = lerpf(31, 62, ease((tau - 3.7f) / 0.2f));
-      if (tau >= 4.7f) y = lerpf(62, 0, ease((tau - 4.7f) / 0.3f));
+      // the round screen reaches further down than the old 128x64 one:
+      // 92 is fully out of sight, 56 shows just the eyes over the bottom edge
+      float y = 92 * ease((tau - 0.5f) / 0.8f);
+      if (tau >= 2.3f) y = lerpf(92, 56, ease((tau - 2.3f) / 0.6f));
+      if (tau >= 3.7f) y = lerpf(56, 92, ease((tau - 3.7f) / 0.2f));
+      if (tau >= 4.7f) y = lerpf(92, 0, ease((tau - 4.7f) / 0.3f));
       if (tau >= 5.0f) y = -4 * sinf((tau - 5.0f) * 16) * expf(-5 * (tau - 5.0f));
       f.oy = y;
     } else if (m == MIRROR) {
@@ -800,6 +873,7 @@ class CarFace {
   }
   void actOverlay(Mood m, float tau, float cx, float cy, float mx, float my) {
     if (m == SNEEZE) {  // the spray
+      fg_ = C_SPRAY;
       float x = (tau - 2.9f) / 0.35f;
       if (x >= 0 && x < 1) for (int i = 0; i < 6; i++) {
         float a = (i % 3 - 1) * 0.35f, sd = i < 3 ? 1 : -1, r0 = 12 + 26 * x;
@@ -807,18 +881,21 @@ class CarFace {
       }
     } else if (m == FLY) {
       if (tau < 7.9f) {
+        fg_ = C_FLY;
         float q[2]; flyPos(tau, q);
         float wy = (tau > 5.8f && tau < 7.1f) ? 0.5f : (sinf(t_ * 60) > 0 ? 2.5f : 0.5f);
         capsule(q[0] - 0.8f, q[1], q[0] + 0.8f, q[1], 1.3f);
         capsule(q[0] - 1, q[1] - 1, q[0] - 3.5f, q[1] - 1 - wy, 0.6f);
         capsule(q[0] + 1, q[1] - 1, q[0] + 3.5f, q[1] - 1 - wy, 0.6f);
       }
+      fg_ = C_PUFF;
       float u = (tau - 7.0f) / 0.35f;  // the puff that blows it off
       if (u > 0 && u < 1) for (int i = -1; i <= 1; i++)
         capsule(mx + i * (2 + 3 * u), my - 5 - 8 * u, mx + i * (3 + 4 * u), my - 9 - 8 * u, 0.7f);
     } else if (m == WIPERS) {
       float s1 = ease((tau - 3.0f) / 0.9f), s2 = ease((tau - 4.2f) / 0.9f);
       float phi = 3.0543f - 2.9671f * (s1 - s2), swept = 3.0543f - 2.9671f * s1;
+      fg_ = C_RAIN;
       for (int i = 0; i < 6; i++) {
         float ta = 0.3f + 0.4f * i;
         if (tau < ta || atan2f(80 - DROPY[i], DROPX[i] - 64) > swept) continue;
@@ -826,16 +903,23 @@ class CarFace {
         capsule(DROPX[i], y - 3.5f, DROPX[i], y, 0.7f);
         capsule(DROPX[i], y, DROPX[i], y, 1.9f);
       }
-      if (s1 > 0.001f && s2 < 0.999f)
+      if (s1 > 0.001f && s2 < 0.999f) {
+        // on the round screen the pivot is in view, so draw the arm and its hub too
+        fg_ = C_WIPER;
+        capsule(64, 80, 64 + 22 * cosf(phi), 80 - 22 * sinf(phi), 0.9f);
+        capsule(64, 80, 64, 80, 2.4f);
         capsule(64 + 22 * cosf(phi), 80 - 22 * sinf(phi), 64 + 84 * cosf(phi), 80 - 84 * sinf(phi), 1.6f);
+      }
     } else if (m == HICCUP) {
+      fg_ = C_MOUTH;
       if (win(tau, 3.4f, 5.4f, 0.15f) > 0.5f) for (int s = -1; s <= 1; s += 2) {  // puffed cheeks
         capsule(mx + s * 10, my - 4, mx + s * 13, my, 0.8f);
         capsule(mx + s * 13, my, mx + s * 10, my + 4, 0.8f);
       }
       for (int i = 0; i < 4; i++) {
         float x = tau - HIC[i];
-        if (x >= 0 && x < 0.3f) { capsule(cx + 57, cy + 7, cx + 60, cy + 3, 0.7f); capsule(cx + 60, cy + 11, cx + 63, cy + 9, 0.7f); }
+        fg_ = C_PUFF;
+        if (x >= 0 && x < 0.3f) { capsule(cx + 53, cy + 7, cx + 56, cy + 3, 0.7f); capsule(cx + 56, cy + 11, cx + 59, cy + 9, 0.7f); }
       }
       float u = (tau - 5.4f) / 0.5f;
       if (u > 0 && u < 1) for (int i = -1; i <= 1; i++)
@@ -843,18 +927,20 @@ class CarFace {
     } else if (m == MIRROR) {  // a glint off the wink
       float u = (tau - 4.0f) / 0.7f;
       if (u > 0 && u < 1) {
+        fg_ = C_SHINE;
         float s = 4.5f * sinf(3.14159f * u), sx = cx + cur_[EYE_SPREAD] + 14, sy = cur_[EYE_Y] + cy - 13;
         capsule(sx - s, sy, sx + s, sy, 0.6f); capsule(sx, sy - s, sx, sy + s, 0.6f);
       }
     } else if (m == DREAM) {
+      fg_ = C_BUBBLE;
       if (tau > 1.2f && tau < 6.8f) capsule(103, 33, 103, 33, 1.3f);
       if (tau > 1.5f && tau < 6.8f) capsule(107, 27, 107, 27, 1.9f);
       float R = 11 * ease((tau - 1.8f) / 0.5f);
       if (tau < 6.8f && R > 1.5f) {
         capsule(114, 12, 114, 12, R);
-        fg_ = 1 - fg_;
+        fg_ = C_BG;
         capsule(114, 12, 114, 12, R - 1.3f);
-        fg_ = 1 - fg_;
+        fg_ = C_EYE;
         if (R > 8) {  // the little turbo it is dreaming about
           for (int i = 0; i < 3; i++) {
             float a = tau * 4 + i * 2.0944f;
@@ -865,6 +951,7 @@ class CarFace {
           capsule(114, 12, 114, 12, 1.7f);
         }
       }
+      fg_ = C_BUBBLE;
       float u = (tau - 6.8f) / 0.25f;  // pop
       if (u >= 0 && u < 1) for (int i = 0; i < 6; i++) {
         float a = i * 1.0472f + 0.5f, r0 = 8 + 8 * u;
@@ -900,27 +987,48 @@ class CarFace {
     }
   }
 
-  // ---- raster helpers (pixel centres at +0.5) ----
+  void buildPalette() {
+    for (int i = 0; i < COLOUR_COUNT; i++) pal_[i] = rgb565(PALETTE_RGB[i]);
+    // blush: pink, or green when queasy, faded in over the background
+    uint32_t c = mixRgb(PALETTE_RGB[C_BLUSH], BLUSH_GREEN, clampf(green_ * 1.4f, 0, 1));
+    pal_[C_BLUSH] = rgb565(mixRgb(PALETTE_RGB[C_BG], c, 0.4f + 0.5f * clampf((blush_ - 0.2f) / 0.8f, 0, 1)));
+  }
+  static uint32_t mixRgb(uint32_t a, uint32_t b, float t) {
+    uint32_t o = 0;
+    for (int sh = 0; sh <= 16; sh += 8) {
+      float ca = (a >> sh) & 255, cb = (b >> sh) & 255;
+      o |= (uint32_t)(ca + (cb - ca) * t + 0.5f) << sh;
+    }
+    return o;
+  }
+
+  // ---- raster helpers ----
+  // Shapes are given in 128x64 design units and drawn at full 240x240
+  // resolution (pixel centres at +0.5), so edges stay crisp at the bigger size.
+  static float sx(float u) { return ORG_X + u * SCALE; }
+  static float sy(float v) { return ORG_Y + v * SCALE; }
+
   void hspan(int y, float xa, float xb) {
-    if (y < 0 || y >= 64) return;
+    if (y < 0 || y >= SCREEN_PX) return;
     int a = (int)ceilf(xa - 0.5f), b = (int)floorf(xb - 0.5f);
     if (a < 0) a = 0;
-    if (b > 127) b = 127;
+    if (b > SCREEN_PX - 1) b = SCREEN_PX - 1;
     if (b >= a) d_.drawFastHLine(a, y, b - a + 1, fg_);
   }
   void vspan(int x, float ya, float yb) {
-    if (x < 0 || x >= 128) return;
+    if (x < 0 || x >= SCREEN_PX) return;
     int a = (int)ceilf(ya - 0.5f), b = (int)floorf(yb - 0.5f);
     if (a < 0) a = 0;
-    if (b > 63) b = 63;
+    if (b > SCREEN_PX - 1) b = SCREEN_PX - 1;
     if (b >= a) d_.drawFastVLine(x, a, b - a + 1, fg_);
   }
 
   // Ellipse that squashes into a rounded dash as the lid closes; `happy`
-  // carves the bottom out into a ^ arc.
+  // carves the bottom out into a ^ arc. Wide open eyes get a sparkle.
   void eye(float ex, float ey, float rx, float ry, float lid, float happy) {
+    ex = sx(ex); ey = sy(ey); rx *= SCALE; ry *= SCALE;
     float ryE = ry * (1 - lid);
-    if (ryE < 2.6f) ryE = 2.6f;
+    if (ryE < 2.6f * SCALE) ryE = 2.6f * SCALE;
     float cy = ey + (ry - ryE) * 0.35f;
     float rxE = rx * (1 + 0.12f * lid);
     float n = 2 + 4 * lid;
@@ -940,16 +1048,32 @@ class CarFace {
       }
       hspan(y, ex - hw, ex + hw);
     }
+    // sparkle, upper left, fading out as the lid comes down or the eye smiles
+    float k = (1 - lid / 0.35f) * (1 - happy / 0.3f);
+    if (k > 0 && rx > 5 * SCALE) {
+      uint8_t c = fg_; fg_ = C_SHINE;
+      float r = rx * 0.26f * fminf(1, k * 1.5f);
+      if (r > 1.2f) discPx(ex - rx * 0.36f, cy - ryE * 0.4f, r);
+      if (r > 2.2f) discPx(ex + rx * 0.3f, cy + ryE * 0.33f, r * 0.42f);
+      fg_ = c;
+    }
+  }
+  void discPx(float x, float y, float r) {
+    int y0 = (int)floorf(y - r), y1 = (int)ceilf(y + r);
+    for (int yy = y0; yy <= y1; yy++) {
+      float dy = yy + 0.5f - y, h = r * r - dy * dy;
+      if (h > 0) { h = sqrtf(h); hspan(yy, x - h, x + h); }
+    }
   }
 
-  // Thick line with round caps.
   // Rounded stroke from a to b. Each row's span is solved directly (two end
   // circles plus the straight body) instead of testing every pixel.
   void capsule(float ax, float ay, float bx, float by, float r) {
+    ax = sx(ax); ay = sy(ay); bx = sx(bx); by = sy(by); r *= SCALE;
     float dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy;
     int y0 = (int)floorf(fminf(ay, by) - r), y1 = (int)ceilf(fmaxf(ay, by) + r);
     if (y0 < 0) y0 = 0;
-    if (y1 > 63) y1 = 63;
+    if (y1 > SCREEN_PX - 1) y1 = SCREEN_PX - 1;
     float r2 = r * r, rL = r * sqrtf(L2);
     for (int y = y0; y <= y1; y++) {
       float py = y + 0.5f, lo = 1e9f, hi = -1e9f;
@@ -977,7 +1101,9 @@ class CarFace {
   }
 
   // Curve > 0 smiles, open > 0 makes an O, grin bows the bottom lip into a D.
+  // An open mouth is a coral lip round a dark inside.
   void mouth(float cx, float cy, float w, float curve, float open, float grin, float thick) {
+    cx = sx(cx); cy = sy(cy); w *= SCALE; curve *= SCALE; grin *= SCALE; thick *= SCALE;
     float hw = w / 2;
     int x0 = (int)floorf(cx - hw), x1 = (int)ceilf(cx + hw);
     for (int x = x0; x <= x1; x++) {
@@ -989,34 +1115,37 @@ class CarFace {
       float e = hw - fabsf(dx), ht = thick / 2;
       if (e < ht) ht = sqrtf(fmaxf(0, ht * ht - (ht - e) * (ht - e)));
       float oh = open * hw * 0.75f * s;  // keeps an O round at any width
-      vspan(x, base - ht - oh, base + ht + oh + grin * s);
+      float top = base - ht - oh, bot = base + ht + oh + grin * s;
+      fg_ = C_MOUTH;
+      vspan(x, top, bot);
+      float lip = fmaxf(1.6f, thick * 0.42f);
+      if (bot - top > 2 * lip + 1.5f && e > lip) { fg_ = C_MOUTH_IN; vspan(x, top + lip, bot - lip); }
     }
+    fg_ = C_MOUTH;
   }
 
-  // Rounded box of teeth: outline filled, then gaps cut back out in the
-  // background colour. `bend` lifts the middle (the wobbly grimace).
+  // Rounded box of teeth: coral lips, white teeth, dark gaps between them.
+  // `bend` lifts the middle (the wobbly grimace).
   void teethMouth(float cx, float cy, float w, float h, float bend) {
+    cx = sx(cx); cy = sy(cy); w *= SCALE; h *= SCALE; bend *= SCALE;
     float hw = w / 2;
     int x0 = (int)floorf(cx - hw), x1 = (int)ceilf(cx + hw);
-    uint8_t bg = fg_ ? 0 : 1;
+    const float lip = 1.6f;
     for (int x = x0; x <= x1; x++) {
       float t = (x + 0.5f - cx) / hw;
       if (fabsf(t) >= 1) continue;
       float u = 1 - t * t;
-      float mid = cy - bend * u + sinf(t * 7.5f + t_ * 23) * 0.6f;
+      float mid = cy - bend * u + sinf(t * 7.5f + t_ * 23) * 0.6f * SCALE;
       float ht = h / 2 * (fabsf(t) > 0.85f ? 0.7f : 1);
+      fg_ = C_MOUTH;
       vspan(x, mid - ht, mid + ht);
-      if (x <= x0 + 1 || x >= x1 - 1 || x < 0 || x > 127) continue;
-      // tooth gaps every 4 px, and the line where the teeth meet
-      if (((x - x0) & 3) == 0) {
-        int a = (int)ceilf(mid - ht + 1.5f - 0.5f), b = (int)floorf(mid + ht - 1.5f - 0.5f);
-        if (a < 0) a = 0;
-        if (b > 63) b = 63;
-        if (b >= a) d_.drawFastVLine(x, a, b - a + 1, bg);
-      }
-      int my = (int)floorf(mid);
-      if (my > 0 && my < 63 && fabsf(t) < 0.9f) d_.drawFastHLine(x, my, 1, bg);
+      if (x <= x0 + 1 || x >= x1 - 1) continue;
+      // teeth, a gap every 6 px, and the line where they meet
+      fg_ = ((x - x0) % 6) == 0 ? C_MOUTH_IN : C_TEETH;
+      vspan(x, mid - ht + lip, mid + ht - lip);
+      if (fabsf(t) < 0.9f) { fg_ = C_MOUTH_IN; vspan(x, mid - 0.6f, mid + 0.6f); }
     }
+    fg_ = C_MOUTH;
   }
 
   void zee(float x, float y, float s) {
@@ -1056,6 +1185,7 @@ class CarFace {
     fr[1] = my; fa[1] = 1.5708f;
     fs[0] = fs[2] = p[EYE_R]; fs[1] = 5.5f;
     for (int i = 0; i < 3; i++) {
+      fg_ = i == 1 ? C_MOUTH : C_EYE;   // each blade keeps the colour of the feature it came from
       float lx = 0, ly = 0, lr = 0;
       for (int k = 0; k < 6; k++) {
         float rr = lerpf(fr[i], BR[k], q);
@@ -1066,19 +1196,22 @@ class CarFace {
         lx = x; ly = y; lr = rad;
       }
     }
+    fg_ = C_HUB;
     if (morph > 0.15f) capsule(cx, cy, cx, cy, 4.8f * morph);  // hub
   }
 
   // Streaks rushing outward from behind the face.
   void speedLines(float fx) {
+    // round now, like the screen: from just outside the face out past the rim
     int n = (int)(fx * 12 + 0.5f);
+    fg_ = C_SPEED;
     for (int i = 0; i < n; i++) {
       float ang = i * 0.5236f + 0.26f + ((i * 7) % 5) * 0.08f;
       float ph = t_ * 1.6f + ((i * 37) % 11) / 11.0f;
       ph -= floorf(ph);
-      float r0 = 30 + ph * 60, len = 4 + ph * 14;
-      float ca = cosf(ang) * 1.6f, sa = sinf(ang);
-      capsule(64 + ca * r0, 32 + sa * r0 * 0.9f, 64 + ca * (r0 + len), 32 + sa * (r0 + len) * 0.9f, 1.0f);
+      float r0 = 46 + ph * 34, len = 4 + ph * 12;
+      float ca = cosf(ang), sa = sinf(ang);
+      capsule(64 + ca * r0, 32 + sa * r0, 64 + ca * (r0 + len), 32 + sa * (r0 + len), 1.0f);
     }
   }
 };
