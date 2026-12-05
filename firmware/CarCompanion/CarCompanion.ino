@@ -1,5 +1,14 @@
 /*
-Car Companion V0.7 (Seeed XIAO ESP32)
+Car Companion V0.8 (Seeed XIAO ESP32)
+
+V0.8: new screen. The 0.96" 128x64 OLED is replaced by a 1.28" round 240x240
+colour TFT (GC9A01 driver, SPI). The face is drawn in colour and centred on the
+round screen. Wiring (display pin -> XIAO pin):
+  VCC -> 3V3     GND -> GND
+  SCL -> D8 (SPI clock)    SDA -> D10 (SPI data out)
+  CS  -> D1      DC  -> D2      RST -> D3
+The GY-85 stays on I2C: SDA -> D4, SCL -> D5.
+Libraries (Library Manager): "Adafruit GC9A01A" and "Adafruit GFX Library".
 
 V0.7: works out at power-on which sensor axis is up and which is forward (new
 enclosure), turns flipped to match, gentle lean when speeding up or braking,
@@ -16,18 +25,26 @@ then smoothed, gravity-removed g goes to face.drive().
 
 #include <Wire.h>
 #include <ADXL345.h>
-#include <Adafruit_SSD1306.h>
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_GC9A01A.h>
+#include "FaceScreen.h"
 #include "CarFace.h"
 
-//Make Sure Address is Correct
-#define OLED_ADDRESS 0x3C
-#define SCREEN_WIDTH 128
-#define SCREEN_HEIGHT 64
-//Bob's your uncle, this line fixes the Seeeduino Xiao
-#define OLED_RESET -1
+// Round display pins (SCL/SDA on the display go to the XIAO's hardware SPI:
+// D8 = clock, D10 = data). This module also works with CS and RST left
+// unconnected; if you do that, set them to -1 here.
+#define TFT_CS  D1
+#define TFT_DC  D2
+#define TFT_RST D3
+// 0 = header tab at the bottom of the face. If the face shows upside down,
+// try 2 (or 1 / 3 if it's on its side).
+#define TFT_ROTATION 0
+#define TFT_SPI_HZ 40000000
 
-Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
-carface::CarFace<Adafruit_SSD1306> face(display);
+Adafruit_GC9A01A tft(TFT_CS, TFT_DC, TFT_RST);
+carface::FaceScreen<Adafruit_GC9A01A> screen(tft);
+carface::CarFace<carface::FaceScreen<Adafruit_GC9A01A>> face(screen);
 ADXL345 adxl;
 
 // Axis mapping. 0 = X, 1 = Y, 2 = Z on the accelerometer.
@@ -122,10 +139,11 @@ void calibrate() {
 void setup() {
   Serial.begin(115200);
   Wire.begin();
-  Wire.setClock(400000);   // faster I2C = smoother frames
-  display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDRESS);
-  display.clearDisplay();
-  display.display();
+  Wire.setClock(400000);   // fast I2C for the accelerometer
+  tft.begin(TFT_SPI_HZ);
+  tft.setRotation(TFT_ROTATION);
+  tft.fillScreen(GC9A01A_BLACK);
+  if (!screen.begin()) Serial.println("Not enough memory for the frame buffer");
   adxl.powerOn();
 
   calibrate();   // car must be still here
